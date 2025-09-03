@@ -46,7 +46,11 @@ def load_leave_requests():
     data = cur.fetchall()
     cur.close()
     conn.close()
-    return pd.DataFrame(data)
+    # Always return DataFrame with expected columns
+    columns = ['request_id', 'employee_id', 'start_date', 'end_date', 'status', 'submitted_at']
+    if not data:
+        return pd.DataFrame(columns=columns)
+    return pd.DataFrame(data, columns=columns)
 
 def add_employee(name, email, password, role, annual_days):
     conn = get_db_connection()
@@ -70,7 +74,7 @@ def submit_leave_request(emp_id, start_date, end_date):
     duration = (end_date - start_date).days + 1
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT annual_leave_days, used_leave_days FROM employees WHERE employee_id = %s;", (emp_id,))
+    cur.execute("SELECT annual_leave_days, used_leave_days FROM employees WHERE employee_id = %s;", (int(emp_id),))
     row = cur.fetchone()
     if not row:
         cur.close()
@@ -84,7 +88,7 @@ def submit_leave_request(emp_id, start_date, end_date):
     cur.execute("""
         INSERT INTO leave_requests (employee_id, start_date, end_date, status, submitted_at)
         VALUES (%s, %s, %s, %s, %s)
-    """, (emp_id, start_date, end_date, 'Pending', datetime.now()))
+    """, (int(emp_id), start_date, end_date, 'Pending', datetime.now()))
     conn.commit()
     cur.close()
     conn.close()
@@ -104,7 +108,7 @@ def update_leave_status(request_id, status):
     if status == 'Approved':
         cur.execute("""
             UPDATE employees SET used_leave_days = used_leave_days + %s WHERE employee_id = %s
-        """, (duration, emp_id))
+        """, (duration, int(emp_id)))
     cur.execute("UPDATE leave_requests SET status = %s WHERE request_id = %s", (status, request_id))
     conn.commit()
     cur.close()
@@ -177,13 +181,7 @@ st.title("🏖️ Annual Leave Tracker")
 # Initialize DB on first run
 init_db()
 
-# Load data
-try:
-    employees_df = load_employees()
-    leave_requests_df = load_leave_requests()
-except:
-    st.error("Could not connect to database. Is PostgreSQL running?")
-    st.stop()
+# Data will be loaded after login to avoid errors
 
 # Sidebar login
 st.sidebar.header("Login")
@@ -196,27 +194,41 @@ if 'logged_in' not in st.session_state:
     st.session_state.employee = None
 
 if login_button:
-    emp = employees_df[employees_df['email'] == email]
-    if len(emp) > 0:
-        emp = emp.iloc[0]
-        if verify_password(password, emp['password']):
-            st.session_state.logged_in = True
-            st.session_state.employee = emp
-            st.success(f"Logged in as {emp['name']}")
+    try:
+        employees_df = load_employees()
+        emp = employees_df[employees_df['email'] == email]
+        if len(emp) > 0:
+            emp = emp.iloc[0]
+            if verify_password(password, emp['password']):
+                st.session_state.logged_in = True
+                st.session_state.employee = emp
+                st.success(f"Logged in as {emp['name']}")
+            else:
+                st.sidebar.error("Invalid password")
         else:
-            st.sidebar.error("Invalid password")
-    else:
-        st.sidebar.error("Email not found")
+            st.sidebar.error("Email not found")
+    except Exception as e:
+        st.sidebar.error(f"Database connection error: {e}")
 
 if not st.session_state.logged_in:
     st.info("Please log in to continue.")
 else:
     emp = st.session_state.employee
     st.sidebar.success(f"Logged in as {emp['name']} ({emp['role']})")
+    
+    
+    # Load data for the dashboard
+    try:
+        employees_df = load_employees()
+        leave_requests_df = load_leave_requests()
+    except Exception as e:
+        st.error(f"Could not connect to database: {e}")
+        st.stop()
+        
     if st.sidebar.button("Logout"):
         st.session_state.logged_in = False
         st.session_state.employee = None
-        st.experimental_rerun()
+        st.rerun()
 
     # --------------------------
     # Employee Dashboard
@@ -243,18 +255,22 @@ else:
             elif start_date < datetime.now().date():
                 st.error("Cannot request past dates.")
             else:
-                success, msg = submit_leave_request(emp['employee_id'], start_date, end_date)
+                success, msg = submit_leave_request(int(emp['employee_id']), start_date, end_date)
                 if success:
                     st.success(msg)
+                    st.rerun()
                 else:
                     st.error(msg)
 
         st.markdown("---")
         st.header("Your Requests")
-        my_reqs = leave_requests_df[leave_requests_df['employee_id'] == emp['employee_id']].copy()
-        my_reqs['Duration'] = [(r['end_date'] - r['start_date']).days + 1 for _, r in my_reqs.iterrows()]
-        if not my_reqs.empty:
-            st.dataframe(my_reqs[['request_id', 'start_date', 'end_date', 'Duration', 'status', 'submitted_at']])
+        if not leave_requests_df.empty and 'employee_id' in leave_requests_df.columns:
+            my_reqs = leave_requests_df[leave_requests_df['employee_id'] == int(emp['employee_id'])].copy()
+            if not my_reqs.empty:
+                my_reqs['Duration'] = [(r['end_date'] - r['start_date']).days + 1 for _, r in my_reqs.iterrows()]
+                st.dataframe(my_reqs[['request_id', 'start_date', 'end_date', 'Duration', 'status', 'submitted_at']])
+            else:
+                st.info("No requests found.")
         else:
             st.info("No requests found.")
 
@@ -296,10 +312,14 @@ else:
 
         # Pending requests
         st.header("📬 Pending Requests")
-        pending = leave_requests_df[leave_requests_df['status'] == 'Pending']
+        if not leave_requests_df.empty and 'status' in leave_requests_df.columns:
+            pending = leave_requests_df[leave_requests_df['status'] == 'Pending']
+        else:
+            # Ensure columns exist for downstream code
+            pending = pd.DataFrame(columns=['request_id', 'employee_id', 'start_date', 'end_date', 'status', 'submitted_at'])
         if not pending.empty:
             for _, req in pending.iterrows():
-                emp_name = employees_df[employees_df['employee_id'] == req['employee_id']]['name'].values[0]
+                emp_name = employees_df[employees_df['employee_id'] == int(req['employee_id'])]['name'].values[0]
                 duration = (req['end_date'] - req['start_date']).days + 1
                 with st.expander(f"{emp_name}: {req['start_date']} to {req['end_date']} ({duration} days)"):
                     col1, col2 = st.columns(2)
@@ -307,12 +327,12 @@ else:
                         if st.button("✅ Approve", key=f"app_{req['request_id']}"):
                             update_leave_status(req['request_id'], 'Approved')
                             st.success("Approved!")
-                            st.experimental_rerun()
+                            st.rerun()
                     with col2:
                         if st.button("❌ Reject", key=f"rej_{req['request_id']}"):
                             update_leave_status(req['request_id'], 'Rejected')
                             st.success("Rejected!")
-                            st.experimental_rerun()
+                            st.rerun()
         else:
             st.info("No pending requests.")
 
